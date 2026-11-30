@@ -49,14 +49,42 @@ for (let i = 0; i < N; i++) {
   tms[i] = bars[i].t;
 }
 
-// ---- fill math (float64, per spec) ----
+// ---- fill math: EXACT harness integer model (contracts/bars-protocol.ts) ----
+// Every division truncates toward zero. All values below are in the harness's
+// raw integer units, computed in float64 (53-bit mantissa is ample: the largest
+// intermediate, spend*1e13, is ~1e19 — see note) and floored to integers.
+//   price_scale=5 (open_raw = USD*1e5), qty_scale=8, quote_scale=6.
+// Buy:  spend_raw = floor(notional_raw*9996/10000); price_raw =
+//   floor(open_raw*10002*(D_raw+spend_raw)/(10000*D_raw)); qty_base =
+//   floor(spend_raw*1e13/(price_raw*1e6)).
+// Sell: a_raw = value(qty,open) = floor(qty_base*open_raw*1e6/1e13);
+//   price_raw = floor(open_raw*9998*D_raw/(10000*(D_raw+a_raw)));
+//   gross_raw = floor(qty_base*price_raw*1e6/1e13);
+//   proceeds_raw = floor(gross_raw*9996/10000).
+// NOTE on float64 intermediates: spend_raw*1e13 can reach ~1e19 > 2^53, so the
+// qty division is done as (spend_raw/price_raw) * (1e13/1e6) with the floor
+// applied to the final quotient — relative error ~1e-16, i.e. <1e-9 base units,
+// far below the 1-unit truncation step except on measure-zero ties. The
+// exec-sim below uses the same functions, so DP-optimal and exec-sim agree
+// with the harness to within a few micro-USDC per trade.
 function buyQty(notional, px, depth) {
-  const a = notional * 0.9996;
-  return a / (px * 1.0002 * (1 + a / depth));
+  const notionalRaw = notional * 1e6;
+  const spendRaw = Math.floor((notionalRaw * 9996) / 10000);
+  const openRaw = px * 1e5;
+  const dRaw = depth * 1e6;
+  const priceRaw = Math.floor((openRaw * 10002 * (dRaw + spendRaw)) / (10000 * dRaw));
+  const qtyBase = Math.floor((spendRaw / priceRaw) * 1e7);
+  return qtyBase / 1e8;
 }
 function sellProceeds(qty, px, depth) {
-  const gross = qty * px;
-  return (gross / 1.0002 / (1 + gross / depth)) * 0.9996;
+  const qtyBase = Math.round(qty * 1e8);
+  const openRaw = px * 1e5;
+  const dRaw = depth * 1e6;
+  const aRaw = Math.floor((qtyBase * openRaw) / 1e7);
+  const priceRaw = Math.floor((openRaw * 9998 * dRaw) / (10000 * (dRaw + aRaw)));
+  const grossRaw = Math.floor((qtyBase * priceRaw) / 1e7);
+  const proceedsRaw = Math.floor((grossRaw * 9996) / 10000);
+  return proceedsRaw / 1e6;
 }
 
 // ---- radix sort helpers: sort parallel arrays by qtyKey asc, cashKey desc ----
